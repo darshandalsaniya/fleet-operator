@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- upgrades_v1alpha1_fleetupgrade.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

@@ -1,0 +1,29 @@
+apiVersion: upgrades.example.com/v1alpha1
+kind: FleetUpgrade
+metadata:
+  labels:
+    app.kubernetes.io/name: fleet-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: fleetupgrade-sample
+spec:
+  # Version to roll out.
+  targetVersion: "v2"
+  # Which workloads this upgrade applies to.
+  selector:
+    matchLabels:
+      app: demo
+  # Each wave covers this percent of the selected targets, in order.
+  waves:
+    - name: canary
+      percent: 10
+    - name: half
+      percent: 50
+    - name: rest
+      percent: 100
+  # Wait this long after each wave before starting the next.
+  bakeTime: 5m
+  # The wave fails if the error rate goes above this percent.
+  healthGate:
+    maxErrorPercent: 5
+  # Auto or Manual. Auto rolls back when the health gate fails; Manual waits for a person.
+  rollbackPolicy: Auto
