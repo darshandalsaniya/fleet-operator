@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -27,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
+	"fleet-operator/internal/precheck"
 
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,14 +39,16 @@ import (
 // FleetUpgradeReconciler reconciles a FleetUpgrade object
 type FleetUpgradeReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder events.EventRecorder
+	Scheme    *runtime.Scheme
+	Recorder  events.EventRecorder
+	Prechecks []precheck.Check
 }
 
 // +kubebuilder:rbac:groups=upgrades.example.com,resources=fleetupgrades,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=upgrades.example.com,resources=fleetupgrades/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=upgrades.example.com,resources=fleetupgrades/finalizers,verbs=update
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -78,17 +84,61 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		fu.Status.ObservedGeneration = fu.Generation
 	}
 
+	// Run the prechecks while Pending, until they have passed for this spec.
+	// Comparing ObservedGeneration re-runs them if the spec is edited meanwhile.
+	var (
+		requeue    time.Duration
+		prechecked bool
+		blocked    bool
+		summary    string
+	)
+	passed := meta.FindStatusCondition(fu.Status.Conditions, "PrechecksPassed")
+	alreadyPassed := passed != nil && passed.Status == metav1.ConditionTrue && passed.ObservedGeneration == fu.Generation
+	if fu.Status.Phase == upgradesv1alpha1.PhasePending && !alreadyPassed {
+		results, err := precheck.Run(ctx, r.Prechecks, &fu)
+		if err != nil {
+			return ctrl.Result{}, err // could not run: retry with backoff
+		}
+		prechecked = true
+		blocked = precheck.HasBlocking(results)
+		summary = summarize(results)
+
+		cond := metav1.Condition{
+			Type:               "PrechecksPassed",
+			Status:             metav1.ConditionTrue,
+			Reason:             "PrechecksPassed",
+			Message:            summary,
+			ObservedGeneration: fu.Generation,
+		}
+		if blocked {
+			cond.Status = metav1.ConditionFalse
+			cond.Reason = "PrechecksFailed"
+			// Nothing wakes us when the cluster heals, so look again later.
+			requeue = 30 * time.Second
+		}
+		meta.SetStatusCondition(&fu.Status.Conditions, cond)
+	}
+
 	if !equality.Semantic.DeepEqual(before, &fu.Status) {
 		if err := r.Status().Update(ctx, &fu); err != nil {
 			return ctrl.Result{}, err
 		}
-		// Events are best-effort, so emit after the write succeeds.
+		// Events are best-effort, so emit after the write succeeds. A blocked
+		// upgrade re-checks every 30s, but the status is then unchanged, so no
+		// write happens and no event repeats.
 		if accepted {
 			r.Recorder.Eventf(&fu, nil, "Normal", "Accepted", "Reconcile", "FleetUpgrade %s accepted", fu.Name)
 		}
+		if prechecked {
+			if blocked {
+				r.Recorder.Eventf(&fu, nil, "Warning", "PrechecksFailed", "Prechecks", "%s", summary)
+			} else {
+				r.Recorder.Eventf(&fu, nil, "Normal", "PrechecksPassed", "Prechecks", "%s", summary)
+			}
+		}
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -97,4 +147,19 @@ func (r *FleetUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&upgradesv1alpha1.FleetUpgrade{}).
 		Named("fleetupgrade").
 		Complete(r)
+}
+
+// summarize lists every check that did not pass, with its severity, so a
+// warning is visible even when nothing blocks.
+func summarize(results []precheck.Result) string {
+	var problems []string
+	for _, r := range results {
+		if !r.Passed {
+			problems = append(problems, fmt.Sprintf("%s (%s): %s", r.Name, r.Severity, r.Message))
+		}
+	}
+	if len(problems) == 0 {
+		return "all checks passed"
+	}
+	return strings.Join(problems, "; ")
 }

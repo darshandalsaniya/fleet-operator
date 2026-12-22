@@ -22,7 +22,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,7 +56,11 @@ var _ = Describe("FleetUpgrade Controller", func() {
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: upgradesv1alpha1.FleetUpgradeSpec{
+						TargetVersion: "1.5.0",
+						Waves:         []upgradesv1alpha1.Wave{{Name: "all", Percent: 100}},
+						HealthGate:    upgradesv1alpha1.HealthGate{MaxErrorPercent: 5},
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
@@ -72,16 +78,21 @@ var _ = Describe("FleetUpgrade Controller", func() {
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &FleetUpgradeReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:   k8sClient,
+				Scheme:   k8sClient.Scheme(),
+				Recorder: events.NewFakeRecorder(10),
 			}
 
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
+
+			By("checking the status: accepted, and prechecks passed (none are configured)")
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePending))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "PrechecksPassed")).To(BeTrue())
 		})
 	})
 })

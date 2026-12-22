@@ -2,7 +2,7 @@
 
 A Kubernetes operator (Kubebuilder, Go) for staged rollouts. You describe an upgrade as a `FleetUpgrade` resource, and the controller will roll the new version out in waves, wait between waves, check health, and roll back on failure.
 
-**Status:** the API (CRD types, validation and sample) is done. The controller is not implemented yet.
+**Status:** the API (CRD types, validation and sample) is done. The controller accepts an upgrade and runs prechecks. Waves, bake time, the health gate and rollback are not implemented yet.
 
 ## The FleetUpgrade API
 
@@ -34,8 +34,21 @@ kubectl get fleetupgrades
 
 Invalid values are rejected by the API server, with no controller needed. For example `percent: 0` or `rollbackPolicy: Bogus` fail on `kubectl apply`.
 
+## Prechecks
+
+While an upgrade is `Pending`, the controller runs safety checks (package `internal/precheck`) and records the result in the `PrechecksPassed` condition. A failed `Block` check keeps the upgrade `Pending` and the controller looks again every 30s. A `Warn` is shown in the condition message but does not stop the upgrade.
+
+| Check | Blocks when |
+|---|---|
+| `ReplicaHealth` | a selected Deployment or StatefulSet is not fully ready and updated (a half-finished rollout counts), or nothing matches the selector |
+| `Version` | `targetVersion` is not semver, is older than the running image tag, or skips a major or minor (warns if the current tag is not semver) |
+| `NoConcurrentUpgrade` | another `FleetUpgrade` in the namespace is `Progressing`, `Paused` or `RollingBack` |
+
+A check is a small `Check` interface, so adding one is a new file. Natural next checks: certificate expiry and resource headroom.
+
+Known gap: two upgrades created at the same moment can both pass `NoConcurrentUpgrade`.
+
 ## Roadmap
 - Controller: reconcile waves, bake time and the health gate against a demo workload.
-- Status conditions and events.
 - Rollback on a failed gate.
 - Metrics (Prometheus) as the health signal.

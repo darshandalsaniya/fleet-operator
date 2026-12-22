@@ -37,6 +37,7 @@ import (
 
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
 	"fleet-operator/internal/controller"
+	"fleet-operator/internal/precheck"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -182,10 +183,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	c := mgr.GetClient()
 	if err := (&controller.FleetUpgradeReconciler{
-		Client:   mgr.GetClient(),
+		Client:   c,
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorder("fleetupgrade-controller"),
+		Prechecks: []precheck.Check{
+			&precheck.ReplicaHealth{Reader: c},
+			&precheck.Version{Reader: c},
+			&precheck.NoConcurrentUpgrade{Reader: c},
+		},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fleetupgrade")
 		os.Exit(1)
