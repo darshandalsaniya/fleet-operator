@@ -31,6 +31,7 @@ import (
 
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
 	"fleet-operator/internal/precheck"
+	"fleet-operator/internal/waves"
 
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,7 +49,7 @@ type FleetUpgradeReconciler struct {
 // +kubebuilder:rbac:groups=upgrades.example.com,resources=fleetupgrades/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=upgrades.example.com,resources=fleetupgrades/finalizers,verbs=update
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch;patch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -119,6 +120,45 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		meta.SetStatusCondition(&fu.Status.Conditions, cond)
 	}
 
+	// Once the prechecks pass, plan the waves against the real number of units.
+	// A wave list that cannot be planned is a spec error that waiting will not
+	// fix, so it fails instead of retrying.
+	var (
+		started, invalid bool
+		moved            int
+	)
+	if (fu.Status.Phase == upgradesv1alpha1.PhasePending && !blocked) || fu.Status.Phase == upgradesv1alpha1.PhaseProgressing {
+		units, err := waves.Units(ctx, r.Client, &fu)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		counts, planErr := waves.Plan(len(units), fu.Spec.Waves)
+		cond := metav1.Condition{Type: "Progressing", ObservedGeneration: fu.Generation}
+		switch {
+		case planErr != nil:
+			invalid = true
+			fu.Status.Phase = upgradesv1alpha1.PhaseFailed
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "InvalidWaves", planErr.Error()
+			meta.SetStatusCondition(&fu.Status.Conditions, cond)
+		case fu.Status.Phase == upgradesv1alpha1.PhasePending:
+			started = true
+			fu.Status.Phase = upgradesv1alpha1.PhaseProgressing
+			fu.Status.CurrentWave = 0
+			cond.Status, cond.Reason = metav1.ConditionTrue, "Started"
+			cond.Message = fmt.Sprintf("%d workloads in %d waves", len(units), len(fu.Spec.Waves))
+			meta.SetStatusCondition(&fu.Status.Conditions, cond)
+		}
+
+		// Move the workloads up to the end of the current wave. Ones already at
+		// the target version are skipped, so repeating this is harmless.
+		if fu.Status.Phase == upgradesv1alpha1.PhaseProgressing && int(fu.Status.CurrentWave) < len(counts) {
+			moved, err = waves.Apply(ctx, r.Client, units[:counts[fu.Status.CurrentWave]], fu.Spec.TargetVersion)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
 	if !equality.Semantic.DeepEqual(before, &fu.Status) {
 		if err := r.Status().Update(ctx, &fu); err != nil {
 			return ctrl.Result{}, err
@@ -129,6 +169,12 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if accepted {
 			r.Recorder.Eventf(&fu, nil, "Normal", "Accepted", "Reconcile", "FleetUpgrade %s accepted", fu.Name)
 		}
+		if started {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Started", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
+		}
+		if invalid {
+			r.Recorder.Eventf(&fu, nil, "Warning", "InvalidWaves", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
+		}
 		if prechecked {
 			if blocked {
 				r.Recorder.Eventf(&fu, nil, "Warning", "PrechecksFailed", "Prechecks", "%s", summary)
@@ -136,6 +182,11 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				r.Recorder.Eventf(&fu, nil, "Normal", "PrechecksPassed", "Prechecks", "%s", summary)
 			}
 		}
+	}
+
+	if moved > 0 {
+		wave := fu.Spec.Waves[fu.Status.CurrentWave]
+		r.Recorder.Eventf(&fu, nil, "Normal", "WaveApplied", "Waves", "wave %q: %d workloads moved to %s", wave.Name, moved, fu.Spec.TargetVersion)
 	}
 
 	return ctrl.Result{RequeueAfter: requeue}, nil
