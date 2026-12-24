@@ -2,7 +2,7 @@
 
 A Kubernetes operator (Kubebuilder, Go) for staged rollouts. You describe an upgrade as a `FleetUpgrade` resource, and the controller will roll the new version out in waves, wait between waves, check health, and roll back on failure.
 
-**Status:** the API (CRD types, validation and sample) is done. The controller accepts an upgrade, runs prechecks, plans the waves and applies the first wave (`internal/waves`). Moving on to later waves, bake time, the health gate and rollback are not implemented yet.
+**Status:** the API (CRD types, validation and sample) is done. The controller accepts an upgrade, runs prechecks, then rolls the waves out in order (`internal/waves`), waiting the bake time between them, until it succeeds. The health gate, pause and rollback are not implemented yet.
 
 ## The FleetUpgrade API
 

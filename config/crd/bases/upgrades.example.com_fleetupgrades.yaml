@@ -222,6 +222,13 @@ spec:
                 - RollingBack
                 - Failed
                 type: string
+              waveAppliedAt:
+                description: |-
+                  WaveAppliedAt is when the current wave's workloads were all moved to the
+                  target version. The bake time counts from here, and it is cleared when the
+                  next wave starts.
+                format: date-time
+                type: string
             type: object
         required:
         - spec

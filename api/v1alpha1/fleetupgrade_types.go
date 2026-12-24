@@ -97,6 +97,12 @@ type FleetUpgradeStatus struct {
 	// +optional
 	CurrentWave int32 `json:"currentWave,omitempty"`
 
+	// WaveAppliedAt is when the current wave's workloads were all moved to the
+	// target version. The bake time counts from here, and it is cleared when the
+	// next wave starts.
+	// +optional
+	WaveAppliedAt *metav1.Time `json:"waveAppliedAt,omitempty"`
+
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 

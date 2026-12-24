@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -42,6 +43,7 @@ type FleetUpgradeReconciler struct {
 	client.Client
 	Scheme    *runtime.Scheme
 	Recorder  events.EventRecorder
+	Clock     clock.Clock
 	Prechecks []precheck.Check
 }
 
@@ -124,8 +126,9 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// A wave list that cannot be planned is a spec error that waiting will not
 	// fix, so it fails instead of retrying.
 	var (
-		started, invalid bool
-		moved            int
+		started, invalid, succeeded bool
+		moved                       int
+		movedWave                   string
 	)
 	if (fu.Status.Phase == upgradesv1alpha1.PhasePending && !blocked) || fu.Status.Phase == upgradesv1alpha1.PhaseProgressing {
 		units, err := waves.Units(ctx, r.Client, &fu)
@@ -156,6 +159,40 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			if err != nil {
 				return ctrl.Result{}, err
 			}
+			movedWave = fu.Spec.Waves[fu.Status.CurrentWave].Name
+
+			// The wave is in place. The bake time counts from the first reconcile
+			// that sees it so; the stored time survives operator restarts. Wait for
+			// whatever is left of it (no sleeping: requeue instead).
+			now := r.Clock.Now()
+			if fu.Status.WaveAppliedAt == nil {
+				applied := metav1.NewTime(now)
+				fu.Status.WaveAppliedAt = &applied
+			}
+			var left time.Duration
+			if fu.Spec.BakeTime != nil {
+				left = fu.Status.WaveAppliedAt.Add(fu.Spec.BakeTime.Duration).Sub(now)
+			}
+
+			// Baked: go on to the next wave, or finish after the last one.
+			switch {
+			case left > 0:
+				requeue = left
+			case int(fu.Status.CurrentWave)+1 < len(counts):
+				fu.Status.CurrentWave++
+				fu.Status.WaveAppliedAt = nil
+			default:
+				succeeded = true
+				fu.Status.Phase = upgradesv1alpha1.PhaseSucceeded
+				meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+					Type: "Progressing", Status: metav1.ConditionFalse, Reason: "Succeeded",
+					Message: fmt.Sprintf("all %d waves done", len(counts)), ObservedGeneration: fu.Generation,
+				})
+				meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+					Type: "Ready", Status: metav1.ConditionTrue, Reason: "Succeeded",
+					Message: "upgrade complete", ObservedGeneration: fu.Generation,
+				})
+			}
 		}
 	}
 
@@ -172,6 +209,9 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if started {
 			r.Recorder.Eventf(&fu, nil, "Normal", "Started", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
 		}
+		if succeeded {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Succeeded", "Waves", "upgrade to %s complete", fu.Spec.TargetVersion)
+		}
 		if invalid {
 			r.Recorder.Eventf(&fu, nil, "Warning", "InvalidWaves", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
 		}
@@ -185,8 +225,7 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if moved > 0 {
-		wave := fu.Spec.Waves[fu.Status.CurrentWave]
-		r.Recorder.Eventf(&fu, nil, "Normal", "WaveApplied", "Waves", "wave %q: %d workloads moved to %s", wave.Name, moved, fu.Spec.TargetVersion)
+		r.Recorder.Eventf(&fu, nil, "Normal", "WaveApplied", "Waves", "wave %q: %d workloads moved to %s", movedWave, moved, fu.Spec.TargetVersion)
 	}
 
 	return ctrl.Result{RequeueAfter: requeue}, nil

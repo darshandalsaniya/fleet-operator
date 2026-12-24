@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -84,6 +86,7 @@ var _ = Describe("FleetUpgrade Controller", func() {
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: events.NewFakeRecorder(10),
+				Clock:    clocktesting.NewFakeClock(time.Now()),
 			}
 
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
@@ -91,16 +94,15 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			By("checking the status: prechecks passed (none are configured), so it started")
+			By("checking the status: prechecks passed (none are configured); one wave, no bake time, nothing to move, so it succeeds")
 			var got upgradesv1alpha1.FleetUpgrade
 			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
-			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseProgressing))
-			Expect(got.Status.CurrentWave).To(BeZero())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseSucceeded))
 			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "PrechecksPassed")).To(BeTrue())
-			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "Progressing")).To(BeTrue())
+			Expect(meta.IsStatusConditionFalse(got.Status.Conditions, "Progressing")).To(BeTrue())
 		})
 
-		It("should move only the first wave's workloads to the target version", func() {
+		It("should roll the waves out in order and succeed", func() {
 			labels := map[string]string{"app": "demo"}
 			for _, name := range []string{"web-a", "web-b", "web-c"} {
 				d := &appsv1.Deployment{
@@ -122,9 +124,11 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			fleetupgrade.Spec.Selector = metav1.LabelSelector{MatchLabels: labels}
 			fleetupgrade.Spec.TargetVersion = "v2"
 			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "first", Percent: 40}, {Name: "rest", Percent: 100}}
+			fleetupgrade.Spec.BakeTime = &metav1.Duration{Duration: 10 * time.Minute}
 			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
 
-			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10)}
+			clk := clocktesting.NewFakeClock(time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC))
+			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10), Clock: clk}
 			imageOf := func(name string) string {
 				var d appsv1.Deployment
 				Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: resourceNamespace, Name: name}, &d)).To(Succeed())
@@ -133,12 +137,56 @@ var _ = Describe("FleetUpgrade Controller", func() {
 
 			// The first reconcile starts the upgrade and applies wave 0; the second changes nothing.
 			for range 2 {
-				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 				Expect(err).NotTo(HaveOccurred())
 				Expect(imageOf("web-a")).To(Equal("app:v2"))
 				Expect(imageOf("web-b")).To(Equal("app:v2"))
 				Expect(imageOf("web-c")).To(Equal("app:1.0.0"))
+				Expect(res.RequeueAfter).To(Equal(10*time.Minute), "bake time has just started")
 			}
+
+			By("waiting out the bake time: the requeue shrinks, then stops")
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.WaveAppliedAt).NotTo(BeNil())
+			Expect(got.Status.WaveAppliedAt.Time.Equal(clk.Now())).To(BeTrue())
+
+			clk.Step(4 * time.Minute)
+			res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(6 * time.Minute))
+
+			By("moving to wave 1 once wave 0 has baked")
+			clk.Step(6 * time.Minute)
+			res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeZero())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseProgressing))
+			Expect(got.Status.CurrentWave).To(Equal(int32(1)))
+			Expect(got.Status.WaveAppliedAt).To(BeNil())
+			Expect(imageOf("web-c")).To(Equal("app:1.0.0"), "wave 1 is not applied until the next reconcile")
+
+			By("applying wave 1, baking it, and succeeding")
+			res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(imageOf("web-c")).To(Equal("app:v2"))
+			Expect(res.RequeueAfter).To(Equal(10 * time.Minute))
+
+			clk.Step(10 * time.Minute)
+			res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeZero())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseSucceeded))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "Ready")).To(BeTrue())
+
+			By("doing nothing once it has succeeded")
+			rv := got.ResourceVersion
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.ResourceVersion).To(Equal(rv))
 		})
 
 		It("should fail when the waves cannot be planned", func() {
@@ -148,7 +196,7 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
 
 			recorder := events.NewFakeRecorder(10)
-			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: recorder}
+			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: recorder, Clock: clocktesting.NewFakeClock(time.Now())}
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 
