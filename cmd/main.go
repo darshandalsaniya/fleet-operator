@@ -38,6 +38,7 @@ import (
 
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
 	"fleet-operator/internal/controller"
+	"fleet-operator/internal/healthgate"
 	"fleet-operator/internal/precheck"
 	// +kubebuilder:scaffold:imports
 )
@@ -62,12 +63,15 @@ func main() {
 	var webhookPort int
 	var enableLeaderElection bool
 	var probeAddr string
+	var prometheusURL string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.StringVar(&prometheusURL, "prometheus-url", "",
+		"Base URL of the Prometheus server for health gate checks (empty disables the gate).")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -185,6 +189,10 @@ func main() {
 	}
 
 	c := mgr.GetClient()
+	var gate healthgate.Checker
+	if prometheusURL != "" {
+		gate = &healthgate.Prometheus{URL: prometheusURL}
+	}
 	if err := (&controller.FleetUpgradeReconciler{
 		Client:   c,
 		Scheme:   mgr.GetScheme(),
@@ -195,6 +203,7 @@ func main() {
 			&precheck.Version{Reader: c},
 			&precheck.NoConcurrentUpgrade{Reader: c},
 		},
+		HealthGate: gate,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fleetupgrade")
 		os.Exit(1)

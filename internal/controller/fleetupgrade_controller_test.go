@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -35,7 +36,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
+	"fleet-operator/internal/healthgate"
 )
+
+type fakeGate struct {
+	res healthgate.Result
+	err error
+}
+
+func (f *fakeGate) Check(_ context.Context, _ string, _ int32) (healthgate.Result, error) {
+	return f.res, f.err
+}
 
 var _ = Describe("FleetUpgrade Controller", func() {
 	Context("When reconciling a resource", func() {
@@ -207,6 +218,79 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Reason).To(Equal("InvalidWaves"))
 			Expect(cond.Message).To(ContainSubstring("must be 100"))
+		})
+
+		It("should advance and succeed when the health gate passes", func() {
+			recorder := events.NewFakeRecorder(10)
+			gate := &fakeGate{res: healthgate.Result{Passed: true, HasData: true, ErrorPercent: 0, Message: "error rate 0.00% within limit 5%"}}
+			r := &FleetUpgradeReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: recorder,
+				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
+			}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseSucceeded))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "HealthGatePassed")).To(BeTrue())
+		})
+
+		It("should pause when the health gate fails and stay paused", func() {
+			recorder := events.NewFakeRecorder(10)
+			gate := &fakeGate{res: healthgate.Result{Passed: false, HasData: true, ErrorPercent: 27, Message: "error rate 27.00% exceeds limit 5%"}}
+			r := &FleetUpgradeReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: recorder,
+				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
+			}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			Expect(meta.IsStatusConditionFalse(got.Status.Conditions, "HealthGatePassed")).To(BeTrue())
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("HealthGateFailed"))
+
+			rv := got.ResourceVersion
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.ResourceVersion).To(Equal(rv))
+		})
+
+		It("should requeue when the health gate has no traffic data", func() {
+			gate := &fakeGate{res: healthgate.Result{HasData: false, Message: "no traffic data for version 1.5.0"}}
+			r := &FleetUpgradeReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10),
+				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
+			}
+			res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(30 * time.Second))
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseProgressing))
+			cond := meta.FindStatusCondition(got.Status.Conditions, "HealthGatePassed")
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionUnknown))
+			Expect(cond.Reason).To(Equal("NoData"))
+		})
+
+		It("should return an error when the health gate cannot run", func() {
+			gate := &fakeGate{err: stderrors.New("prometheus unreachable")}
+			r := &FleetUpgradeReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10),
+				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
+			}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).To(MatchError("prometheus unreachable"))
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).NotTo(Equal(upgradesv1alpha1.PhaseSucceeded))
+			Expect(got.Status.Phase).NotTo(Equal(upgradesv1alpha1.PhasePaused))
 		})
 	})
 })

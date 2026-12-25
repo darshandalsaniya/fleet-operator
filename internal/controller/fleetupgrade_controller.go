@@ -31,6 +31,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
+	"fleet-operator/internal/healthgate"
 	"fleet-operator/internal/precheck"
 	"fleet-operator/internal/waves"
 
@@ -41,10 +42,11 @@ import (
 // FleetUpgradeReconciler reconciles a FleetUpgrade object
 type FleetUpgradeReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
-	Recorder  events.EventRecorder
-	Clock     clock.Clock
-	Prechecks []precheck.Check
+	Scheme     *runtime.Scheme
+	Recorder   events.EventRecorder
+	Clock      clock.Clock
+	Prechecks  []precheck.Check
+	HealthGate healthgate.Checker
 }
 
 // +kubebuilder:rbac:groups=upgrades.example.com,resources=fleetupgrades,verbs=get;list;watch;create;update;patch;delete
@@ -127,6 +129,8 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// fix, so it fails instead of retrying.
 	var (
 		started, invalid, succeeded bool
+		gateChecked                 bool
+		gateRes                     healthgate.Result
 		moved                       int
 		movedWave                   string
 	)
@@ -174,24 +178,55 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				left = fu.Status.WaveAppliedAt.Add(fu.Spec.BakeTime.Duration).Sub(now)
 			}
 
-			// Baked: go on to the next wave, or finish after the last one.
+			// Baked: check the health gate, then advance or finish.
 			switch {
 			case left > 0:
 				requeue = left
-			case int(fu.Status.CurrentWave)+1 < len(counts):
-				fu.Status.CurrentWave++
-				fu.Status.WaveAppliedAt = nil
 			default:
-				succeeded = true
-				fu.Status.Phase = upgradesv1alpha1.PhaseSucceeded
-				meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
-					Type: "Progressing", Status: metav1.ConditionFalse, Reason: "Succeeded",
-					Message: fmt.Sprintf("all %d waves done", len(counts)), ObservedGeneration: fu.Generation,
-				})
-				meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
-					Type: "Ready", Status: metav1.ConditionTrue, Reason: "Succeeded",
-					Message: "upgrade complete", ObservedGeneration: fu.Generation,
-				})
+				if r.HealthGate != nil {
+					res, err := r.HealthGate.Check(ctx, fu.Spec.TargetVersion, fu.Spec.HealthGate.MaxErrorPercent)
+					if err != nil {
+						return ctrl.Result{}, err
+					}
+					gateChecked = true
+					gateRes = res
+					cond := metav1.Condition{Type: "HealthGatePassed", ObservedGeneration: fu.Generation}
+					switch {
+					case !res.HasData:
+						cond.Status, cond.Reason, cond.Message = metav1.ConditionUnknown, "NoData", res.Message
+						meta.SetStatusCondition(&fu.Status.Conditions, cond)
+						requeue = 30 * time.Second
+					case !res.Passed:
+						cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "HealthGateFailed", res.Message
+						meta.SetStatusCondition(&fu.Status.Conditions, cond)
+						fu.Status.Phase = upgradesv1alpha1.PhasePaused
+						meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+							Type: "Progressing", Status: metav1.ConditionFalse, Reason: "HealthGateFailed",
+							Message: res.Message, ObservedGeneration: fu.Generation,
+						})
+					default:
+						cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "HealthGatePassed", res.Message
+						meta.SetStatusCondition(&fu.Status.Conditions, cond)
+					}
+				}
+
+				if fu.Status.Phase == upgradesv1alpha1.PhaseProgressing && requeue == 0 {
+					if int(fu.Status.CurrentWave)+1 < len(counts) {
+						fu.Status.CurrentWave++
+						fu.Status.WaveAppliedAt = nil
+					} else {
+						succeeded = true
+						fu.Status.Phase = upgradesv1alpha1.PhaseSucceeded
+						meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+							Type: "Progressing", Status: metav1.ConditionFalse, Reason: "Succeeded",
+							Message: fmt.Sprintf("all %d waves done", len(counts)), ObservedGeneration: fu.Generation,
+						})
+						meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+							Type: "Ready", Status: metav1.ConditionTrue, Reason: "Succeeded",
+							Message: "upgrade complete", ObservedGeneration: fu.Generation,
+						})
+					}
+				}
 			}
 		}
 	}
@@ -214,6 +249,16 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		if invalid {
 			r.Recorder.Eventf(&fu, nil, "Warning", "InvalidWaves", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
+		}
+		if gateChecked {
+			switch {
+			case !gateRes.HasData:
+				r.Recorder.Eventf(&fu, nil, "Normal", "HealthGateWaiting", "HealthGate", "%s", gateRes.Message)
+			case !gateRes.Passed:
+				r.Recorder.Eventf(&fu, nil, "Warning", "HealthGateFailed", "HealthGate", "%s", gateRes.Message)
+			default:
+				r.Recorder.Eventf(&fu, nil, "Normal", "HealthGatePassed", "HealthGate", "%s", gateRes.Message)
+			}
 		}
 		if prechecked {
 			if blocked {
