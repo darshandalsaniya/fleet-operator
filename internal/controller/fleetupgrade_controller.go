@@ -76,6 +76,7 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// That keeps every reconcile idempotent: a second run changes nothing.
 	before := fu.Status.DeepCopy()
 	accepted := fu.Status.Phase == ""
+	var pausedByUser, resumed bool
 
 	if accepted {
 		fu.Status.Phase = upgradesv1alpha1.PhasePending
@@ -87,6 +88,36 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			ObservedGeneration: fu.Generation,
 		})
 		fu.Status.ObservedGeneration = fu.Generation
+	}
+
+	// User pause and resume. Never interrupt a rollback or terminal state, and
+	// never override a health-gate failure pause (Manual policy).
+	prog := meta.FindStatusCondition(fu.Status.Conditions, "Progressing")
+	switch {
+	case fu.Spec.Paused && (fu.Status.Phase == upgradesv1alpha1.PhasePending || fu.Status.Phase == upgradesv1alpha1.PhaseProgressing):
+		pausedByUser = true
+		fu.Status.Phase = upgradesv1alpha1.PhasePaused
+		meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+			Type:               "Progressing",
+			Status:             metav1.ConditionFalse,
+			Reason:             "PausedByUser",
+			Message:            "paused by user",
+			ObservedGeneration: fu.Generation,
+		})
+	case !fu.Spec.Paused && fu.Status.Phase == upgradesv1alpha1.PhasePaused && prog != nil && prog.Reason == "PausedByUser":
+		resumed = true
+		if fu.Status.WaveAppliedAt != nil || fu.Status.CurrentWave > 0 || len(fu.Status.PreviousImages) > 0 {
+			fu.Status.Phase = upgradesv1alpha1.PhaseProgressing
+		} else {
+			fu.Status.Phase = upgradesv1alpha1.PhasePending
+		}
+		meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+			Type:               "Progressing",
+			Status:             metav1.ConditionTrue,
+			Reason:             "Resumed",
+			Message:            "resumed by user",
+			ObservedGeneration: fu.Generation,
+		})
 	}
 
 	// Run the prechecks while Pending, until they have passed for this spec.
@@ -131,9 +162,76 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		started, invalid, succeeded bool
 		gateChecked                 bool
 		gateRes                     healthgate.Result
+		rollbackStarted, rolledBack bool
+		restored                    int
 		moved                       int
 		movedWave                   string
 	)
+	saveStatus := func() error {
+		if equality.Semantic.DeepEqual(before, &fu.Status) {
+			return nil
+		}
+		if err := r.Status().Update(ctx, &fu); err != nil {
+			return err
+		}
+		before = fu.Status.DeepCopy()
+		// Events are best-effort, so emit after the write succeeds. Clear each
+		// flag once emitted so multiple status writes in one reconcile never
+		// duplicate an event.
+		if accepted {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Accepted", "Reconcile", "FleetUpgrade %s accepted", fu.Name)
+			accepted = false
+		}
+		if pausedByUser {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Paused", "Reconcile", "paused by user")
+			pausedByUser = false
+		}
+		if resumed {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Resumed", "Reconcile", "resumed by user")
+			resumed = false
+		}
+		if prechecked {
+			if blocked {
+				r.Recorder.Eventf(&fu, nil, "Warning", "PrechecksFailed", "Prechecks", "%s", summary)
+			} else {
+				r.Recorder.Eventf(&fu, nil, "Normal", "PrechecksPassed", "Prechecks", "%s", summary)
+			}
+			prechecked = false
+		}
+		if started {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Started", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
+			started = false
+		}
+		if succeeded {
+			r.Recorder.Eventf(&fu, nil, "Normal", "Succeeded", "Waves", "upgrade to %s complete", fu.Spec.TargetVersion)
+			succeeded = false
+		}
+		if invalid {
+			r.Recorder.Eventf(&fu, nil, "Warning", "InvalidWaves", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
+			invalid = false
+		}
+		if gateChecked {
+			switch {
+			case !gateRes.HasData:
+				r.Recorder.Eventf(&fu, nil, "Normal", "HealthGateWaiting", "HealthGate", "%s", gateRes.Message)
+			case !gateRes.Passed:
+				r.Recorder.Eventf(&fu, nil, "Warning", "HealthGateFailed", "HealthGate", "%s", gateRes.Message)
+			default:
+				r.Recorder.Eventf(&fu, nil, "Normal", "HealthGatePassed", "HealthGate", "%s", gateRes.Message)
+			}
+			gateChecked = false
+		}
+		if rollbackStarted {
+			r.Recorder.Eventf(&fu, nil, "Warning", "RollbackStarted", "Rollback", "%s", gateRes.Message)
+			rollbackStarted = false
+		}
+		if rolledBack {
+			r.Recorder.Eventf(&fu, nil, "Normal", "RolledBack", "Rollback", "rolled back %d workloads to previous images", restored)
+			rolledBack = false
+		}
+		return nil
+	}
+
 	if (fu.Status.Phase == upgradesv1alpha1.PhasePending && !blocked) || fu.Status.Phase == upgradesv1alpha1.PhaseProgressing {
 		units, err := waves.Units(ctx, r.Client, &fu)
 		if err != nil {
@@ -159,11 +257,45 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Move the workloads up to the end of the current wave. Ones already at
 		// the target version are skipped, so repeating this is harmless.
 		if fu.Status.Phase == upgradesv1alpha1.PhaseProgressing && int(fu.Status.CurrentWave) < len(counts) {
-			moved, err = waves.Apply(ctx, r.Client, units[:counts[fu.Status.CurrentWave]], fu.Spec.TargetVersion)
+			waveUnits := units[:counts[fu.Status.CurrentWave]]
+			// Write-ahead snapshot: persist each unit's original image before
+			// patching it, so a crash mid-wave cannot lose rollback targets.
+			snapshotChanged := false
+			for _, u := range waveUnits {
+				key, err := waves.UnitKey(u)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if _, exists := fu.Status.PreviousImages[key]; exists {
+					continue
+				}
+				img, err := waves.ImageOf(u)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if img == "" {
+					continue
+				}
+				if fu.Status.PreviousImages == nil {
+					fu.Status.PreviousImages = make(map[string]string)
+				}
+				fu.Status.PreviousImages[key] = img
+				snapshotChanged = true
+			}
+			if snapshotChanged {
+				if err := saveStatus(); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+
+			moved, err = waves.Apply(ctx, r.Client, waveUnits, fu.Spec.TargetVersion)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 			movedWave = fu.Spec.Waves[fu.Status.CurrentWave].Name
+			if moved > 0 {
+				r.Recorder.Eventf(&fu, nil, "Normal", "WaveApplied", "Waves", "wave %q: %d workloads moved to %s", movedWave, moved, fu.Spec.TargetVersion)
+			}
 
 			// The wave is in place. The bake time counts from the first reconcile
 			// that sees it so; the stored time survives operator restarts. Wait for
@@ -199,11 +331,25 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 					case !res.Passed:
 						cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "HealthGateFailed", res.Message
 						meta.SetStatusCondition(&fu.Status.Conditions, cond)
-						fu.Status.Phase = upgradesv1alpha1.PhasePaused
-						meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
-							Type: "Progressing", Status: metav1.ConditionFalse, Reason: "HealthGateFailed",
-							Message: res.Message, ObservedGeneration: fu.Generation,
-						})
+						if fu.Spec.RollbackPolicy == upgradesv1alpha1.RollbackPolicyManual {
+							fu.Status.Phase = upgradesv1alpha1.PhasePaused
+							meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+								Type: "Progressing", Status: metav1.ConditionFalse, Reason: "HealthGateFailed",
+								Message: res.Message, ObservedGeneration: fu.Generation,
+							})
+						} else {
+							rollbackStarted = true
+							fu.Status.Phase = upgradesv1alpha1.PhaseRollingBack
+							meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+								Type: "Progressing", Status: metav1.ConditionFalse, Reason: "RollingBack",
+								Message: res.Message, ObservedGeneration: fu.Generation,
+							})
+							// Persist RollingBack before restoring so a transient
+							// patch error resumes rollback without re-querying the gate.
+							if err := saveStatus(); err != nil {
+								return ctrl.Result{}, err
+							}
+						}
 					default:
 						cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "HealthGatePassed", res.Message
 						meta.SetStatusCondition(&fu.Status.Conditions, cond)
@@ -231,46 +377,31 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	if !equality.Semantic.DeepEqual(before, &fu.Status) {
-		if err := r.Status().Update(ctx, &fu); err != nil {
+	if fu.Status.Phase == upgradesv1alpha1.PhaseRollingBack {
+		units, err := waves.Units(ctx, r.Client, &fu)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-		// Events are best-effort, so emit after the write succeeds. A blocked
-		// upgrade re-checks every 30s, but the status is then unchanged, so no
-		// write happens and no event repeats.
-		if accepted {
-			r.Recorder.Eventf(&fu, nil, "Normal", "Accepted", "Reconcile", "FleetUpgrade %s accepted", fu.Name)
+		restored, err = waves.Restore(ctx, r.Client, units, fu.Status.PreviousImages)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-		if started {
-			r.Recorder.Eventf(&fu, nil, "Normal", "Started", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
-		}
-		if succeeded {
-			r.Recorder.Eventf(&fu, nil, "Normal", "Succeeded", "Waves", "upgrade to %s complete", fu.Spec.TargetVersion)
-		}
-		if invalid {
-			r.Recorder.Eventf(&fu, nil, "Warning", "InvalidWaves", "Waves", "%s", meta.FindStatusCondition(fu.Status.Conditions, "Progressing").Message)
-		}
-		if gateChecked {
-			switch {
-			case !gateRes.HasData:
-				r.Recorder.Eventf(&fu, nil, "Normal", "HealthGateWaiting", "HealthGate", "%s", gateRes.Message)
-			case !gateRes.Passed:
-				r.Recorder.Eventf(&fu, nil, "Warning", "HealthGateFailed", "HealthGate", "%s", gateRes.Message)
-			default:
-				r.Recorder.Eventf(&fu, nil, "Normal", "HealthGatePassed", "HealthGate", "%s", gateRes.Message)
-			}
-		}
-		if prechecked {
-			if blocked {
-				r.Recorder.Eventf(&fu, nil, "Warning", "PrechecksFailed", "Prechecks", "%s", summary)
-			} else {
-				r.Recorder.Eventf(&fu, nil, "Normal", "PrechecksPassed", "Prechecks", "%s", summary)
-			}
-		}
+		rolledBack = true
+		fu.Status.Phase = upgradesv1alpha1.PhaseFailed
+		fu.Status.WaveAppliedAt = nil
+		msg := fmt.Sprintf("rolled back %d workloads to previous images", restored)
+		meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+			Type: "Progressing", Status: metav1.ConditionFalse, Reason: "RolledBack",
+			Message: msg, ObservedGeneration: fu.Generation,
+		})
+		meta.SetStatusCondition(&fu.Status.Conditions, metav1.Condition{
+			Type: "Ready", Status: metav1.ConditionFalse, Reason: "RolledBack",
+			Message: msg, ObservedGeneration: fu.Generation,
+		})
 	}
 
-	if moved > 0 {
-		r.Recorder.Eventf(&fu, nil, "Normal", "WaveApplied", "Waves", "wave %q: %d workloads moved to %s", movedWave, moved, fu.Spec.TargetVersion)
+	if err := saveStatus(); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	return ctrl.Result{RequeueAfter: requeue}, nil

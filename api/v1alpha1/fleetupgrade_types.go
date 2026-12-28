@@ -69,6 +69,11 @@ type FleetUpgradeSpec struct {
 	// +kubebuilder:default=Auto
 	// +optional
 	RollbackPolicy RollbackPolicy `json:"rollbackPolicy,omitempty"`
+
+	// Paused stops the upgrade before the next wave or health gate check when
+	// set to true. Has no effect once the upgrade is rolling back or finished.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
 }
 
 type Phase string
@@ -102,6 +107,12 @@ type FleetUpgradeStatus struct {
 	// next wave starts.
 	// +optional
 	WaveAppliedAt *metav1.Time `json:"waveAppliedAt,omitempty"`
+
+	// PreviousImages stores each workload's original first-container image,
+	// keyed by "<Kind>/<name>", recorded before its first patch so automatic
+	// rollback survives operator restarts.
+	// +optional
+	PreviousImages map[string]string `json:"previousImages,omitempty"`
 
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

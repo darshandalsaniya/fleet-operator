@@ -118,6 +118,13 @@ func (in *FleetUpgradeStatus) DeepCopyInto(out *FleetUpgradeStatus) {
 		in, out := &in.WaveAppliedAt, &out.WaveAppliedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.PreviousImages != nil {
+		in, out := &in.PreviousImages, &out.PreviousImages
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]v1.Condition, len(*in))

@@ -55,6 +55,11 @@ spec:
                 required:
                 - maxErrorPercent
                 type: object
+              paused:
+                description: |-
+                  Paused stops the upgrade before the next wave or health gate check when
+                  set to true. Has no effect once the upgrade is rolling back or finished.
+                type: boolean
               rollbackPolicy:
                 default: Auto
                 enum:
@@ -222,6 +227,14 @@ spec:
                 - RollingBack
                 - Failed
                 type: string
+              previousImages:
+                additionalProperties:
+                  type: string
+                description: |-
+                  PreviousImages stores each workload's original first-container image,
+                  keyed by "<Kind>/<name>", recorded before its first patch so automatic
+                  rollback survives operator restarts.
+                type: object
               waveAppliedAt:
                 description: |-
                   WaveAppliedAt is when the current wave's workloads were all moved to the

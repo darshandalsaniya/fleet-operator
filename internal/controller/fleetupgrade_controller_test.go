@@ -236,7 +236,11 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "HealthGatePassed")).To(BeTrue())
 		})
 
-		It("should pause when the health gate fails and stay paused", func() {
+		It("should pause when the health gate fails with Manual rollback policy and stay paused", func() {
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.RollbackPolicy = upgradesv1alpha1.RollbackPolicyManual
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
 			recorder := events.NewFakeRecorder(10)
 			gate := &fakeGate{res: healthgate.Result{Passed: false, HasData: true, ErrorPercent: 27, Message: "error rate 27.00% exceeds limit 5%"}}
 			r := &FleetUpgradeReconciler{
@@ -257,6 +261,232 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
 			Expect(got.ResourceVersion).To(Equal(rv))
+		})
+
+		It("should snapshot previous images and roll back automatically when the health gate fails", func() {
+			labels := map[string]string{"app": "rollback-demo"}
+			for _, name := range []string{"web-a", "web-b"} {
+				d := &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace, Labels: labels},
+					Spec: appsv1.DeploymentSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: labels},
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{Labels: labels},
+							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:1.0.0"}}},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, d)).To(Succeed())
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, d)).To(Succeed()) })
+			}
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Selector = metav1.LabelSelector{MatchLabels: labels}
+			fleetupgrade.Spec.TargetVersion = "v3"
+			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "canary", Percent: 50}, {Name: "all", Percent: 100}}
+			// RollbackPolicy omitted to also cover default Auto behavior.
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			gate := &fakeGate{res: healthgate.Result{Passed: false, HasData: true, ErrorPercent: 30, Message: "error rate 30.00% exceeds limit 5%"}}
+			r := &FleetUpgradeReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10),
+				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
+			}
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			imageOf := func(name string) string {
+				var d appsv1.Deployment
+				Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: resourceNamespace, Name: name}, &d)).To(Succeed())
+				return d.Spec.Template.Spec.Containers[0].Image
+			}
+			Expect(imageOf("web-a")).To(Equal("app:1.0.0"))
+			Expect(imageOf("web-b")).To(Equal("app:1.0.0"))
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseFailed))
+			Expect(got.Status.PreviousImages).To(Equal(map[string]string{"Deployment/web-a": "app:1.0.0"}))
+			Expect(got.Status.WaveAppliedAt).To(BeNil())
+			Expect(meta.IsStatusConditionFalse(got.Status.Conditions, "HealthGatePassed")).To(BeTrue())
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("RolledBack"))
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Ready").Reason).To(Equal("RolledBack"))
+
+			// Idempotent: reconciling Failed changes nothing.
+			rv := got.ResourceVersion
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.ResourceVersion).To(Equal(rv))
+		})
+
+		It("should resume rollback from PhaseRollingBack without calling the health gate", func() {
+			labels := map[string]string{"app": "resume-rb"}
+			d := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: resourceNamespace, Labels: labels},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: labels},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: labels},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v3"}}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, d)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, d)).To(Succeed()) })
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Selector = metav1.LabelSelector{MatchLabels: labels}
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			fleetupgrade.Status.Phase = upgradesv1alpha1.PhaseRollingBack
+			fleetupgrade.Status.PreviousImages = map[string]string{"Deployment/api": "app:v2"}
+			Expect(k8sClient.Status().Update(ctx, fleetupgrade)).To(Succeed())
+
+			// HealthGate returns an error if called; rollback must not touch it.
+			gate := &fakeGate{err: stderrors.New("should not be called")}
+			r := &FleetUpgradeReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10),
+				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
+			}
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var updated appsv1.Deployment
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: resourceNamespace, Name: "api"}, &updated)).To(Succeed())
+			Expect(updated.Spec.Template.Spec.Containers[0].Image).To(Equal("app:v2"))
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseFailed))
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("RolledBack"))
+		})
+
+		It("should pause and resume mid-bake without losing remaining bake time", func() {
+			labels := map[string]string{"app": "pause-demo"}
+			for _, name := range []string{"web-a", "web-b"} {
+				d := &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace, Labels: labels},
+					Spec: appsv1.DeploymentSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: labels},
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{Labels: labels},
+							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v1"}}},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, d)).To(Succeed())
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, d)).To(Succeed()) })
+			}
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Selector = metav1.LabelSelector{MatchLabels: labels}
+			fleetupgrade.Spec.TargetVersion = "v2"
+			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "first", Percent: 50}, {Name: "all", Percent: 100}}
+			fleetupgrade.Spec.BakeTime = &metav1.Duration{Duration: 10 * time.Minute}
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			clk := clocktesting.NewFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10), Clock: clk}
+
+			res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(10 * time.Minute))
+
+			// Pause after 4 minutes of baking.
+			clk.Step(4 * time.Minute)
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Paused = true
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeZero())
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("PausedByUser"))
+			Expect(got.Status.WaveAppliedAt).NotTo(BeNil())
+
+			// Idempotent while paused.
+			rv := got.ResourceVersion
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.ResourceVersion).To(Equal(rv))
+
+			// Resume: remaining bake time (6m) is preserved.
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Paused = false
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(6 * time.Minute))
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseProgressing))
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("Resumed"))
+		})
+
+		It("should pause while Pending and resume to start normally", func() {
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Paused = true
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10), Clock: clocktesting.NewFakeClock(time.Now())}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("PausedByUser"))
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Paused = false
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseSucceeded))
+		})
+
+		It("should not let spec.paused interrupt PhaseRollingBack or override a Manual health-gate pause", func() {
+			// Case 1: RollingBack still completes even with spec.paused=true.
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Paused = true
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+			fleetupgrade.Status.Phase = upgradesv1alpha1.PhaseRollingBack
+			Expect(k8sClient.Status().Update(ctx, fleetupgrade)).To(Succeed())
+
+			r := &FleetUpgradeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(10), Clock: clocktesting.NewFakeClock(time.Now())}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseFailed))
+
+			// Case 2: HealthGateFailed pause is not cleared when spec.paused=false.
+			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
+			fleetupgrade.Spec.Paused = false
+			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
+			fleetupgrade.Status.Phase = upgradesv1alpha1.PhasePaused
+			meta.SetStatusCondition(&fleetupgrade.Status.Conditions, metav1.Condition{
+				Type: "Progressing", Status: metav1.ConditionFalse, Reason: "HealthGateFailed",
+				Message: "error rate too high", ObservedGeneration: fleetupgrade.Generation,
+			})
+			Expect(k8sClient.Status().Update(ctx, fleetupgrade)).To(Succeed())
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("HealthGateFailed"))
 		})
 
 		It("should requeue when the health gate has no traffic data", func() {
