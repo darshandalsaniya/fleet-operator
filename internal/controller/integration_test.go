@@ -38,7 +38,7 @@ import (
 	"fleet-operator/internal/precheck"
 )
 
-func createReadyDeployment(ctx context.Context, ns, name string, labels map[string]string) *appsv1.Deployment {
+func createReadyDeployment(ctx context.Context, ns, name string, labels map[string]string) {
 	GinkgoHelper()
 	d := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels},
@@ -59,10 +59,9 @@ func createReadyDeployment(ctx context.Context, ns, name string, labels map[stri
 	d.Status.AvailableReplicas = 1
 	d.Status.ObservedGeneration = d.Generation
 	Expect(k8sClient.Status().Update(ctx, d)).To(Succeed())
-	return d
 }
 
-func startTestManager(parentCtx context.Context, ns string, gate healthgate.Checker) ctrl.Manager {
+func startTestManager(parentCtx context.Context, ns string, gate healthgate.Checker) {
 	GinkgoHelper()
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 k8sClient.Scheme(),
@@ -99,7 +98,6 @@ func startTestManager(parentCtx context.Context, ns string, gate healthgate.Chec
 		Eventually(done, 10*time.Second).Should(BeClosed())
 	})
 	Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
-	return mgr
 }
 
 func isClosed(ch <-chan struct{}) bool {
