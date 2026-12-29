@@ -30,7 +30,7 @@ func TestWithTag(t *testing.T) {
 }
 
 func podSpec(images ...string) corev1.PodTemplateSpec {
-	var cs []corev1.Container
+	cs := make([]corev1.Container, 0, len(images))
 	for i, img := range images {
 		cs = append(cs, corev1.Container{Name: string(rune('a' + i)), Image: img})
 	}

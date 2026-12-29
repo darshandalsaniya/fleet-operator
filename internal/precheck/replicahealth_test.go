@@ -16,25 +16,23 @@ import (
 	upgradesv1alpha1 "fleet-operator/api/v1alpha1"
 )
 
-func i32(v int32) *int32 { return &v }
-
 // replicas0 is the desired count the test objects report as already updated, so
 // only the stuck-rollout cases override it.
 func replicas0(r *int32) int32 { return replicas(r) }
 
-func deploy(name, ns string, labels map[string]string, replicas *int32, ready int32, gen, observed int64) *appsv1.Deployment {
+func deploy(name, ns string, labels map[string]string, replicas *int32, ready int32, gen int64) *appsv1.Deployment {
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels, Generation: gen},
 		Spec:       appsv1.DeploymentSpec{Replicas: replicas},
-		Status:     appsv1.DeploymentStatus{ReadyReplicas: ready, UpdatedReplicas: replicas0(replicas), ObservedGeneration: observed},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: ready, UpdatedReplicas: replicas0(replicas), ObservedGeneration: 1},
 	}
 }
 
-func sts(name, ns string, labels map[string]string, replicas *int32, ready int32, gen, observed int64) *appsv1.StatefulSet {
+func sts(name string, labels map[string]string, replicas *int32, ready int32, gen int64) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels, Generation: gen},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: labels, Generation: gen},
 		Spec:       appsv1.StatefulSetSpec{Replicas: replicas},
-		Status:     appsv1.StatefulSetStatus{ReadyReplicas: ready, UpdatedReplicas: replicas0(replicas), ObservedGeneration: observed},
+		Status:     appsv1.StatefulSetStatus{ReadyReplicas: ready, UpdatedReplicas: replicas0(replicas), ObservedGeneration: 1},
 	}
 }
 
@@ -61,50 +59,50 @@ func TestReplicaHealth(t *testing.T) {
 	}{
 		{
 			name:       "all ready",
-			objs:       []client.Object{deploy("a", "ns", app, i32(3), 3, 1, 1), sts("b", "ns", app, i32(2), 2, 1, 1)},
+			objs:       []client.Object{deploy("a", "ns", app, new(int32(3)), 3, 1), sts("b", app, new(int32(2)), 2, 1)},
 			selector:   metav1.LabelSelector{MatchLabels: app},
 			wantPassed: true,
 		},
 		{
 			name:         "deployment missing a replica",
-			objs:         []client.Object{deploy("a", "ns", app, i32(3), 2, 1, 1)},
+			objs:         []client.Object{deploy("a", "ns", app, new(int32(3)), 2, 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "Deployment/a (2/3 ready",
 		},
 		{
 			name:         "statefulset missing a replica",
-			objs:         []client.Object{sts("b", "ns", app, i32(3), 1, 1, 1)},
+			objs:         []client.Object{sts("b", app, new(int32(3)), 1, 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "StatefulSet/b (1/3 ready",
 		},
 		{
 			name:         "one bad among good",
-			objs:         []client.Object{deploy("good", "ns", app, i32(1), 1, 1, 1), deploy("bad", "ns", app, i32(1), 0, 1, 1)},
+			objs:         []client.Object{deploy("good", "ns", app, new(int32(1)), 1, 1), deploy("bad", "ns", app, new(int32(1)), 0, 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "1 of 2 workloads not ready",
 		},
 		{
 			name:         "stale status: spec changed, controller has not caught up",
-			objs:         []client.Object{deploy("a", "ns", app, i32(3), 3, 2, 1)},
+			objs:         []client.Object{deploy("a", "ns", app, new(int32(3)), 3, 2)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "Deployment/a",
 		},
 		{
 			name:       "nil replicas defaults to 1",
-			objs:       []client.Object{deploy("a", "ns", app, nil, 1, 1, 1)},
+			objs:       []client.Object{deploy("a", "ns", app, nil, 1, 1)},
 			selector:   metav1.LabelSelector{MatchLabels: app},
 			wantPassed: true,
 		},
 		{
 			name:         "nil replicas with none ready",
-			objs:         []client.Object{deploy("a", "ns", app, nil, 0, 1, 1)},
+			objs:         []client.Object{deploy("a", "ns", app, nil, 0, 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "0/1 ready",
 		},
 		{
 			name: "stuck rollout: old pods ready, new pod not",
 			objs: []client.Object{func() client.Object {
-				d := deploy("a", "ns", app, i32(2), 2, 1, 1)
+				d := deploy("a", "ns", app, new(int32(2)), 2, 1)
 				d.Status.UpdatedReplicas = 1
 				return d
 			}()},
@@ -114,7 +112,7 @@ func TestReplicaHealth(t *testing.T) {
 		{
 			name: "stuck statefulset rollout",
 			objs: []client.Object{func() client.Object {
-				s := sts("b", "ns", app, i32(3), 3, 1, 1)
+				s := sts("b", app, new(int32(3)), 3, 1)
 				s.Status.UpdatedReplicas = 1
 				return s
 			}()},
@@ -123,19 +121,19 @@ func TestReplicaHealth(t *testing.T) {
 		},
 		{
 			name:         "no workloads match",
-			objs:         []client.Object{deploy("a", "ns", other, i32(1), 1, 1, 1)},
+			objs:         []client.Object{deploy("a", "ns", other, new(int32(1)), 1, 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "no Deployments or StatefulSets match",
 		},
 		{
 			name:         "other namespace is ignored",
-			objs:         []client.Object{deploy("a", "elsewhere", app, i32(1), 1, 1, 1)},
+			objs:         []client.Object{deploy("a", "elsewhere", app, new(int32(1)), 1, 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "no Deployments or StatefulSets match",
 		},
 		{
 			name:       "unselected unhealthy workload is ignored",
-			objs:       []client.Object{deploy("a", "ns", app, i32(1), 1, 1, 1), deploy("x", "ns", other, i32(1), 0, 1, 1)},
+			objs:       []client.Object{deploy("a", "ns", app, new(int32(1)), 1, 1), deploy("x", "ns", other, new(int32(1)), 0, 1)},
 			selector:   metav1.LabelSelector{MatchLabels: app},
 			wantPassed: true,
 		},

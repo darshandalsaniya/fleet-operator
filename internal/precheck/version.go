@@ -88,8 +88,12 @@ func compareVersions(currentTag, target string) (Severity, string) {
 	}
 
 	var curMajor, curMinor, tgtMajor, tgtMinor int
-	fmt.Sscanf(semver.MajorMinor(current), "v%d.%d", &curMajor, &curMinor)
-	fmt.Sscanf(semver.MajorMinor(target), "v%d.%d", &tgtMajor, &tgtMinor)
+	if _, err := fmt.Sscanf(semver.MajorMinor(current), "v%d.%d", &curMajor, &curMinor); err != nil {
+		return SeverityWarn, fmt.Sprintf("cannot parse version %q", current)
+	}
+	if _, err := fmt.Sscanf(semver.MajorMinor(target), "v%d.%d", &tgtMajor, &tgtMinor); err != nil {
+		return SeverityWarn, fmt.Sprintf("cannot parse version %q", target)
+	}
 	if tgtMajor-curMajor > 1 {
 		return SeverityBlock, fmt.Sprintf("skips a major version (%s to %s)", current, target)
 	}

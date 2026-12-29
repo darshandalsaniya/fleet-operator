@@ -124,16 +124,18 @@ func TestRun(t *testing.T) {
 	}
 }
 
+const replicaHealthCheck = "replica-health"
+
 func TestRunErrorWrapsAndNamesCheck(t *testing.T) {
 	boom := errors.New("api unavailable")
 	_, err := Run(context.Background(),
-		[]Check{fakeCheck{name: "replica-health", err: boom}},
+		[]Check{fakeCheck{name: replicaHealthCheck, err: boom}},
 		&upgradesv1alpha1.FleetUpgrade{})
 
 	if !errors.Is(err, boom) {
 		t.Errorf("error should wrap the cause, got %v", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "replica-health") {
+	if err == nil || !strings.Contains(err.Error(), replicaHealthCheck) {
 		t.Errorf("error should name the failing check, got %v", err)
 	}
 }
@@ -155,13 +157,13 @@ func TestRunStopsAtFirstError(t *testing.T) {
 
 func TestRunSetsNameFromCheck(t *testing.T) {
 	// The fake returns a Result with no Name; the runner must fill it in.
-	check := fakeCheck{name: "replica-health", result: Result{Passed: true}}
+	check := fakeCheck{name: replicaHealthCheck, result: Result{Passed: true}}
 	results, err := Run(context.Background(), []Check{check}, &upgradesv1alpha1.FleetUpgrade{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if results[0].Name != "replica-health" {
-		t.Errorf("Name = %q, want %q", results[0].Name, "replica-health")
+	if results[0].Name != replicaHealthCheck {
+		t.Errorf("Name = %q, want %q", results[0].Name, replicaHealthCheck)
 	}
 }
 

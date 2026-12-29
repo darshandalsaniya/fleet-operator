@@ -9,7 +9,7 @@ import (
 )
 
 func waveList(percents ...int32) []upgradesv1alpha1.Wave {
-	var ws []upgradesv1alpha1.Wave
+	ws := make([]upgradesv1alpha1.Wave, 0, len(percents))
 	for _, p := range percents {
 		ws = append(ws, upgradesv1alpha1.Wave{Name: "w", Percent: p})
 	}

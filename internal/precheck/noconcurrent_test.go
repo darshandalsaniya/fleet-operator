@@ -32,6 +32,7 @@ func TestNoConcurrentUpgrade(t *testing.T) {
 		rollingBack = upgradesv1alpha1.PhaseRollingBack
 		succeeded   = upgradesv1alpha1.PhaseSucceeded
 		failed      = upgradesv1alpha1.PhaseFailed
+		onlyX       = "[x]"
 	)
 
 	tests := []struct {
@@ -42,9 +43,9 @@ func TestNoConcurrentUpgrade(t *testing.T) {
 	}{
 		{"no other upgrades", nil, true, ""},
 		{"only itself exists", []client.Object{upgrade("me", "ns", progressing)}, true, ""},
-		{"another is progressing", []client.Object{upgrade("x", "ns", progressing)}, false, "[x]"},
-		{"another is paused", []client.Object{upgrade("x", "ns", paused)}, false, "[x]"},
-		{"another is rolling back", []client.Object{upgrade("x", "ns", rollingBack)}, false, "[x]"},
+		{"another is progressing", []client.Object{upgrade("x", "ns", progressing)}, false, onlyX},
+		{"another is paused", []client.Object{upgrade("x", "ns", paused)}, false, onlyX},
+		{"another is rolling back", []client.Object{upgrade("x", "ns", rollingBack)}, false, onlyX},
 		{"others that are not running are ignored", []client.Object{
 			upgrade("a", "ns", pending), upgrade("b", "ns", succeeded), upgrade("c", "ns", failed), upgrade("d", "ns", "")}, true, ""},
 		{"another namespace is ignored", []client.Object{upgrade("x", "elsewhere", progressing)}, true, ""},

@@ -53,6 +53,10 @@ var _ = Describe("FleetUpgrade Controller", func() {
 		const (
 			resourceName      = "test-resource"
 			resourceNamespace = "default"
+			waveAll           = "all"
+			testApp           = "app"
+			testWebA          = "web-a"
+			testAppImageV1    = "app:1.0.0"
 		)
 
 		ctx := context.Background()
@@ -74,7 +78,7 @@ var _ = Describe("FleetUpgrade Controller", func() {
 					},
 					Spec: upgradesv1alpha1.FleetUpgradeSpec{
 						TargetVersion: "1.5.0",
-						Waves:         []upgradesv1alpha1.Wave{{Name: "all", Percent: 100}},
+						Waves:         []upgradesv1alpha1.Wave{{Name: waveAll, Percent: 100}},
 						HealthGate:    upgradesv1alpha1.HealthGate{MaxErrorPercent: 5},
 					},
 				}
@@ -114,15 +118,15 @@ var _ = Describe("FleetUpgrade Controller", func() {
 		})
 
 		It("should roll the waves out in order and succeed", func() {
-			labels := map[string]string{"app": "demo"}
-			for _, name := range []string{"web-a", "web-b", "web-c"} {
+			labels := map[string]string{testApp: "demo"}
+			for _, name := range []string{testWebA, "web-b", "web-c"} {
 				d := &appsv1.Deployment{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace, Labels: labels},
 					Spec: appsv1.DeploymentSpec{
 						Selector: &metav1.LabelSelector{MatchLabels: labels},
 						Template: corev1.PodTemplateSpec{
 							ObjectMeta: metav1.ObjectMeta{Labels: labels},
-							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:1.0.0"}}},
+							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testApp, Image: testAppImageV1}}},
 						},
 					},
 				}
@@ -150,9 +154,9 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			for range 2 {
 				res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 				Expect(err).NotTo(HaveOccurred())
-				Expect(imageOf("web-a")).To(Equal("app:v2"))
+				Expect(imageOf(testWebA)).To(Equal("app:v2"))
 				Expect(imageOf("web-b")).To(Equal("app:v2"))
-				Expect(imageOf("web-c")).To(Equal("app:1.0.0"))
+				Expect(imageOf("web-c")).To(Equal(testAppImageV1))
 				Expect(res.RequeueAfter).To(Equal(10*time.Minute), "bake time has just started")
 			}
 
@@ -176,7 +180,7 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseProgressing))
 			Expect(got.Status.CurrentWave).To(Equal(int32(1)))
 			Expect(got.Status.WaveAppliedAt).To(BeNil())
-			Expect(imageOf("web-c")).To(Equal("app:1.0.0"), "wave 1 is not applied until the next reconcile")
+			Expect(imageOf("web-c")).To(Equal(testAppImageV1), "wave 1 is not applied until the next reconcile")
 
 			By("applying wave 1, baking it, and succeeding")
 			res, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
@@ -264,15 +268,15 @@ var _ = Describe("FleetUpgrade Controller", func() {
 		})
 
 		It("should snapshot previous images and roll back automatically when the health gate fails", func() {
-			labels := map[string]string{"app": "rollback-demo"}
-			for _, name := range []string{"web-a", "web-b"} {
+			labels := map[string]string{testApp: "rollback-demo"}
+			for _, name := range []string{testWebA, "web-b"} {
 				d := &appsv1.Deployment{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace, Labels: labels},
 					Spec: appsv1.DeploymentSpec{
 						Selector: &metav1.LabelSelector{MatchLabels: labels},
 						Template: corev1.PodTemplateSpec{
 							ObjectMeta: metav1.ObjectMeta{Labels: labels},
-							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:1.0.0"}}},
+							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testApp, Image: testAppImageV1}}},
 						},
 					},
 				}
@@ -283,7 +287,7 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
 			fleetupgrade.Spec.Selector = metav1.LabelSelector{MatchLabels: labels}
 			fleetupgrade.Spec.TargetVersion = "v3"
-			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "canary", Percent: 50}, {Name: "all", Percent: 100}}
+			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "canary", Percent: 50}, {Name: waveAll, Percent: 100}}
 			// RollbackPolicy omitted to also cover default Auto behavior.
 			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
 
@@ -301,13 +305,13 @@ var _ = Describe("FleetUpgrade Controller", func() {
 				Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: resourceNamespace, Name: name}, &d)).To(Succeed())
 				return d.Spec.Template.Spec.Containers[0].Image
 			}
-			Expect(imageOf("web-a")).To(Equal("app:1.0.0"))
-			Expect(imageOf("web-b")).To(Equal("app:1.0.0"))
+			Expect(imageOf(testWebA)).To(Equal(testAppImageV1))
+			Expect(imageOf("web-b")).To(Equal(testAppImageV1))
 
 			var got upgradesv1alpha1.FleetUpgrade
 			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
 			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseFailed))
-			Expect(got.Status.PreviousImages).To(Equal(map[string]string{"Deployment/web-a": "app:1.0.0"}))
+			Expect(got.Status.PreviousImages).To(Equal(map[string]string{"Deployment/web-a": testAppImageV1}))
 			Expect(got.Status.WaveAppliedAt).To(BeNil())
 			Expect(meta.IsStatusConditionFalse(got.Status.Conditions, "HealthGatePassed")).To(BeTrue())
 			Expect(meta.FindStatusCondition(got.Status.Conditions, "Progressing").Reason).To(Equal("RolledBack"))
@@ -322,14 +326,14 @@ var _ = Describe("FleetUpgrade Controller", func() {
 		})
 
 		It("should resume rollback from PhaseRollingBack without calling the health gate", func() {
-			labels := map[string]string{"app": "resume-rb"}
+			labels := map[string]string{testApp: "resume-rb"}
 			d := &appsv1.Deployment{
 				ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: resourceNamespace, Labels: labels},
 				Spec: appsv1.DeploymentSpec{
 					Selector: &metav1.LabelSelector{MatchLabels: labels},
 					Template: corev1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: labels},
-						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v3"}}},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testApp, Image: "app:v3"}}},
 					},
 				},
 			}
@@ -365,15 +369,15 @@ var _ = Describe("FleetUpgrade Controller", func() {
 		})
 
 		It("should pause and resume mid-bake without losing remaining bake time", func() {
-			labels := map[string]string{"app": "pause-demo"}
-			for _, name := range []string{"web-a", "web-b"} {
+			labels := map[string]string{testApp: "pause-demo"}
+			for _, name := range []string{testWebA, "web-b"} {
 				d := &appsv1.Deployment{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace, Labels: labels},
 					Spec: appsv1.DeploymentSpec{
 						Selector: &metav1.LabelSelector{MatchLabels: labels},
 						Template: corev1.PodTemplateSpec{
 							ObjectMeta: metav1.ObjectMeta{Labels: labels},
-							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v1"}}},
+							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: testApp, Image: "app:v1"}}},
 						},
 					},
 				}
@@ -384,7 +388,7 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(k8sClient.Get(ctx, typeNamespacedName, fleetupgrade)).To(Succeed())
 			fleetupgrade.Spec.Selector = metav1.LabelSelector{MatchLabels: labels}
 			fleetupgrade.Spec.TargetVersion = "v2"
-			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "first", Percent: 50}, {Name: "all", Percent: 100}}
+			fleetupgrade.Spec.Waves = []upgradesv1alpha1.Wave{{Name: "first", Percent: 50}, {Name: waveAll, Percent: 100}}
 			fleetupgrade.Spec.BakeTime = &metav1.Duration{Duration: 10 * time.Minute}
 			Expect(k8sClient.Update(ctx, fleetupgrade)).To(Succeed())
 

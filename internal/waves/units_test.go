@@ -48,7 +48,7 @@ func TestUnits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	var got []string
+	got := make([]string, 0, len(units))
 	for _, u := range units {
 		got = append(got, u.GetName())
 	}
