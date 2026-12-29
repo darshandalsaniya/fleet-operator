@@ -297,7 +297,17 @@ var _ = Describe("FleetUpgrade Controller", func() {
 				Clock: clocktesting.NewFakeClock(time.Now()), HealthGate: gate,
 			}
 
+			// First reconcile snapshots PreviousImages and persists PhaseRollingBack;
+			// the watch-triggered second reconcile executes Restore and marks Failed.
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var got upgradesv1alpha1.FleetUpgrade
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseRollingBack))
+			Expect(got.Status.PreviousImages).To(Equal(map[string]string{"Deployment/web-a": testAppImageV1}))
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 
 			imageOf := func(name string) string {
@@ -308,7 +318,6 @@ var _ = Describe("FleetUpgrade Controller", func() {
 			Expect(imageOf(testWebA)).To(Equal(testAppImageV1))
 			Expect(imageOf("web-b")).To(Equal(testAppImageV1))
 
-			var got upgradesv1alpha1.FleetUpgrade
 			Expect(k8sClient.Get(ctx, typeNamespacedName, &got)).To(Succeed())
 			Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseFailed))
 			Expect(got.Status.PreviousImages).To(Equal(map[string]string{"Deployment/web-a": testAppImageV1}))

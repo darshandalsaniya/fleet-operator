@@ -102,6 +102,11 @@ func (r *FleetUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := st.reconcileWaves(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
+	// If this reconcile persisted PhaseRollingBack, yield so the watch event
+	// drives the restore in a fresh reconcile (avoids 409 Conflict races).
+	if st.yield {
+		return ctrl.Result{}, nil
+	}
 	if err := st.reconcileRollback(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -118,6 +123,7 @@ type reconcileState struct {
 	before *upgradesv1alpha1.FleetUpgradeStatus
 
 	requeue time.Duration
+	yield   bool
 
 	accepted                    bool
 	pausedByUser, resumed       bool
@@ -415,8 +421,12 @@ func (s *reconcileState) handleGateFailure(ctx context.Context, msg string) erro
 		Message: msg, ObservedGeneration: s.fu.Generation,
 	})
 	// Persist RollingBack before restoring so a transient patch error resumes
-	// rollback without re-querying the gate.
-	return s.saveStatus(ctx)
+	// rollback without re-querying the gate, then yield to the watch event.
+	if err := s.saveStatus(ctx); err != nil {
+		return err
+	}
+	s.yield = true
+	return nil
 }
 
 func (s *reconcileState) advanceWave(totalWaves int) {
