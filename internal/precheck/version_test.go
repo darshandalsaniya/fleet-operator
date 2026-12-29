@@ -110,7 +110,7 @@ func TestVersionCheck(t *testing.T) {
 		{"only the first container counts", []client.Object{mk("a", "app:1.4.2", "sidecar:9.9.9")}, "1.5.0", true, "", ""},
 		{"no containers warns", []client.Object{mk("a")}, "1.5.0", false, SeverityWarn, "cannot verify"},
 		{"statefulset is checked too", []client.Object{func() client.Object {
-			s := sts("s", app, new(int32(1)), 1, 1)
+			s := sts("s", app, new(int32(1)), 1)
 			s.Spec.Template.Spec.Containers = []corev1.Container{{Image: "db:2.0.0"}}
 			return s
 		}()}, "1.0.0", false, SeverityBlock, "StatefulSet/s: downgrade"},

@@ -28,9 +28,9 @@ func deploy(name, ns string, labels map[string]string, replicas *int32, ready in
 	}
 }
 
-func sts(name string, labels map[string]string, replicas *int32, ready int32, gen int64) *appsv1.StatefulSet {
+func sts(name string, labels map[string]string, replicas *int32, ready int32) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: labels, Generation: gen},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: labels, Generation: 1},
 		Spec:       appsv1.StatefulSetSpec{Replicas: replicas},
 		Status:     appsv1.StatefulSetStatus{ReadyReplicas: ready, UpdatedReplicas: replicas0(replicas), ObservedGeneration: 1},
 	}
@@ -59,7 +59,7 @@ func TestReplicaHealth(t *testing.T) {
 	}{
 		{
 			name:       "all ready",
-			objs:       []client.Object{deploy("a", "ns", app, new(int32(3)), 3, 1), sts("b", app, new(int32(2)), 2, 1)},
+			objs:       []client.Object{deploy("a", "ns", app, new(int32(3)), 3, 1), sts("b", app, new(int32(2)), 2)},
 			selector:   metav1.LabelSelector{MatchLabels: app},
 			wantPassed: true,
 		},
@@ -71,7 +71,7 @@ func TestReplicaHealth(t *testing.T) {
 		},
 		{
 			name:         "statefulset missing a replica",
-			objs:         []client.Object{sts("b", app, new(int32(3)), 1, 1)},
+			objs:         []client.Object{sts("b", app, new(int32(3)), 1)},
 			selector:     metav1.LabelSelector{MatchLabels: app},
 			wantContains: "StatefulSet/b (1/3 ready",
 		},
@@ -112,7 +112,7 @@ func TestReplicaHealth(t *testing.T) {
 		{
 			name: "stuck statefulset rollout",
 			objs: []client.Object{func() client.Object {
-				s := sts("b", app, new(int32(3)), 3, 1)
+				s := sts("b", app, new(int32(3)), 3)
 				s.Status.UpdatedReplicas = 1
 				return s
 			}()},
