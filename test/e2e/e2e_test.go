@@ -36,6 +36,20 @@ import (
 // namespace where the project is deployed in
 const namespace = "fleet-operator-system"
 
+// promStubNamespace hosts the lightweight Prometheus HTTP stub for e2e health gates.
+const promStubNamespace = "e2e-workloads"
+
+const (
+	goodNamespace = "e2e-good"
+	badNamespace  = "e2e-bad"
+
+	demoBaseImage = "registry.k8s.io/pause:3.10"
+	demoImageV100 = "fleet-e2e-demo:1.0.0"
+	demoImageV110 = "fleet-e2e-demo:1.1.0"
+	demoImageV111 = "fleet-e2e-demo:1.1.1"
+	promStubImage = "public.ecr.aws/docker/library/python:3.12-alpine"
+)
+
 // serviceAccountName created for the project
 const serviceAccountName = "fleet-operator-controller-manager"
 
@@ -72,11 +86,43 @@ var _ = Describe("Manager", Ordered, func() {
 		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
+
+		By("preparing demo workload images and loading them into Kind")
+		cmd = exec.Command("docker", "pull", demoBaseImage)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to pull base demo image")
+		for _, tag := range []string{demoImageV100, demoImageV110, demoImageV111} {
+			cmd = exec.Command("docker", "tag", demoBaseImage, tag)
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred(), "Failed to tag demo image "+tag)
+			Expect(utils.LoadImageToKindClusterWithName(tag)).To(Succeed(), "Failed to load "+tag+" into Kind")
+		}
+
+		By("deploying the Prometheus stub for health-gate checks")
+		Expect(deployPromStub()).To(Succeed(), "Failed to deploy Prometheus stub")
+
+		By("configuring the controller-manager with --prometheus-url")
+		patch := fmt.Sprintf(`[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--prometheus-url=http://prom-stub.%s.svc.cluster.local:9090"}]`, promStubNamespace)
+		cmd = exec.Command("kubectl", "patch", "deployment", "fleet-operator-controller-manager",
+			"-n", namespace, "--type=json", "-p", patch)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to patch controller-manager with --prometheus-url")
+
+		cmd = exec.Command("kubectl", "rollout", "status", "deployment/fleet-operator-controller-manager",
+			"-n", namespace, "--timeout=3m")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Controller-manager rollout did not complete after patching")
 	})
 
 	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
 	// and deleting the namespace.
 	AfterAll(func() {
+		By("removing e2e workload namespaces")
+		for _, ns := range []string{goodNamespace, badNamespace, promStubNamespace} {
+			cmd := exec.Command("kubectl", "delete", "ns", ns, "--ignore-not-found")
+			_, _ = utils.Run(cmd)
+		}
+
 		By("cleaning up the curl pod for metrics")
 		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
 		_, _ = utils.Run(cmd)
@@ -270,17 +316,258 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
-		// TODO: Customize the e2e test suite with scenarios specific to your project.
-		// Consider applying sample/CR(s) and check their status and/or verifying
-		// the reconciliation by using the metrics, i.e.:
-		// metricsOutput, err := getMetricsOutput()
-		// Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-		// Expect(metricsOutput).To(ContainSubstring(
-		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
-		//    strings.ToLower(<Kind>),
-		// ))
+		It("should complete a healthy staged rollout end-to-end", func() {
+			Expect(applyWorkloadFixtures(goodNamespace, "good-app")).To(Succeed())
+
+			By("applying a FleetUpgrade targeting healthy version 1.1.0")
+			fuManifest := fmt.Sprintf(`
+apiVersion: upgrades.example.com/v1alpha1
+kind: FleetUpgrade
+metadata:
+  name: good-rollout
+  namespace: %s
+spec:
+  targetVersion: "1.1.0"
+  selector:
+    matchLabels:
+      app: good-app
+  waves:
+    - name: canary
+      percent: 50
+    - name: all
+      percent: 100
+  bakeTime: 2s
+  healthGate:
+    maxErrorPercent: 5
+  rollbackPolicy: Auto
+`, goodNamespace)
+			Expect(kubectlApplyYAML(fuManifest)).To(Succeed())
+
+			By("waiting for FleetUpgrade to reach Succeeded")
+			Eventually(func(g Gomega) {
+				phase, err := utils.Run(exec.Command("kubectl", "get", "fleetupgrade", "good-rollout",
+					"-n", goodNamespace, "-o", "jsonpath={.status.phase}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(phase).To(Equal("Succeeded"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("verifying both deployments run fleet-e2e-demo:1.1.0")
+			for _, name := range []string{"web-a", "web-b"} {
+				img, err := utils.Run(exec.Command("kubectl", "get", "deployment", name,
+					"-n", goodNamespace, "-o", "jsonpath={.spec.template.spec.containers[0].image}"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(img).To(Equal(demoImageV110))
+			}
+		})
+
+		It("should automatically roll back a failing rollout end-to-end", func() {
+			Expect(applyWorkloadFixtures(badNamespace, "bad-app")).To(Succeed())
+
+			By("applying a FleetUpgrade targeting unhealthy version 1.1.1")
+			fuManifest := fmt.Sprintf(`
+apiVersion: upgrades.example.com/v1alpha1
+kind: FleetUpgrade
+metadata:
+  name: bad-rollout
+  namespace: %s
+spec:
+  targetVersion: "1.1.1"
+  selector:
+    matchLabels:
+      app: bad-app
+  waves:
+    - name: canary
+      percent: 50
+    - name: all
+      percent: 100
+  bakeTime: 2s
+  healthGate:
+    maxErrorPercent: 5
+  rollbackPolicy: Auto
+`, badNamespace)
+			Expect(kubectlApplyYAML(fuManifest)).To(Succeed())
+
+			By("waiting for FleetUpgrade to roll back and reach Failed (RolledBack)")
+			Eventually(func(g Gomega) {
+				phase, err := utils.Run(exec.Command("kubectl", "get", "fleetupgrade", "bad-rollout",
+					"-n", badNamespace, "-o", "jsonpath={.status.phase}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(phase).To(Equal("Failed"))
+				reason, err := utils.Run(exec.Command("kubectl", "get", "fleetupgrade", "bad-rollout",
+					"-n", badNamespace, "-o", `jsonpath={.status.conditions[?(@.type=='Progressing')].reason}`))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(reason).To(Equal("RolledBack"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("verifying previousImages was recorded and both deployments are back on 1.0.0")
+			prevImg, err := utils.Run(exec.Command("kubectl", "get", "fleetupgrade", "bad-rollout",
+				"-n", badNamespace, "-o", `go-template={{ index .status.previousImages "Deployment/web-a" }}`))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(prevImg).To(Equal(demoImageV100))
+
+			for _, name := range []string{"web-a", "web-b"} {
+				img, err := utils.Run(exec.Command("kubectl", "get", "deployment", name,
+					"-n", badNamespace, "-o", "jsonpath={.spec.template.spec.containers[0].image}"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(img).To(Equal(demoImageV100))
+			}
+		})
 	})
 })
+
+func kubectlApplyYAML(manifest string) error {
+	f, err := os.CreateTemp("", "fleet-e2e-*.yaml")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	if _, err := f.WriteString(manifest); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	_, err = utils.Run(exec.Command("kubectl", "apply", "-f", f.Name()))
+	return err
+}
+
+func deployPromStub() error {
+	manifest := fmt.Sprintf(`
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prom-stub
+  namespace: %s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prom-stub
+  template:
+    metadata:
+      labels:
+        app: prom-stub
+    spec:
+      containers:
+      - name: stub
+        image: %s
+        ports:
+        - containerPort: 9090
+        command: ["python3", "-c"]
+        args:
+        - |
+          import http.server, json, urllib.parse
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("query", [""])[0]
+                  if 'version="1.1.0"' in q:
+                      res = [{"value": [1700000000, "0"]}]
+                  elif 'version="1.1.1"' in q:
+                      res = [{"value": [1700000000, "30"]}]
+                  else:
+                      res = []
+                  body = json.dumps({"status": "success", "data": {"resultType": "vector", "result": res}}).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args):
+                  pass
+          http.server.HTTPServer(("0.0.0.0", 9090), H).serve_forever()
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prom-stub
+  namespace: %s
+spec:
+  selector:
+    app: prom-stub
+  ports:
+  - port: 9090
+    targetPort: 9090
+`, promStubNamespace, promStubNamespace, promStubImage, promStubNamespace)
+	if err := kubectlApplyYAML(manifest); err != nil {
+		return err
+	}
+	_, err := utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/prom-stub",
+		"-n", promStubNamespace, "--timeout=3m"))
+	return err
+}
+
+func applyWorkloadFixtures(ns, appLabel string) error {
+	manifest := fmt.Sprintf(`
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-a
+  namespace: %s
+  labels:
+    app: %s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: %s
+      unit: web-a
+  template:
+    metadata:
+      labels:
+        app: %s
+        unit: web-a
+    spec:
+      containers:
+      - name: app
+        image: %s
+        imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-b
+  namespace: %s
+  labels:
+    app: %s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: %s
+      unit: web-b
+  template:
+    metadata:
+      labels:
+        app: %s
+        unit: web-b
+    spec:
+      containers:
+      - name: app
+        image: %s
+        imagePullPolicy: IfNotPresent
+`, ns, ns, appLabel, appLabel, appLabel, demoImageV100,
+		ns, appLabel, appLabel, appLabel, demoImageV100)
+	if err := kubectlApplyYAML(manifest); err != nil {
+		return err
+	}
+	for _, name := range []string{"web-a", "web-b"} {
+		if _, err := utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/"+name,
+			"-n", ns, "--timeout=2m")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // serviceAccountToken returns a token for the specified service account in the given namespace.
 // It uses the Kubernetes TokenRequest API to generate a token by directly sending a request

@@ -1,54 +1,103 @@
 # fleet-operator
 
-A Kubernetes operator (Kubebuilder, Go) for staged rollouts. You describe an upgrade as a `FleetUpgrade` resource, and the controller will roll the new version out in waves, wait between waves, check health, and roll back on failure.
+A Kubernetes operator (Kubebuilder, Go) for staged fleet rollouts. Declare an upgrade as a `FleetUpgrade` custom resource, and the controller runs safety prechecks, rolls workloads out in percentage waves, waits a bake period between waves, evaluates a Prometheus error-rate health gate, supports user pause/resume, and rolls back automatically (or pauses for manual action) on failure.
 
-**Status:** the API (CRD types, validation and sample) is done. The controller accepts an upgrade, runs prechecks, then rolls the waves out in order (`internal/waves`), waiting the bake time between them, until it succeeds. The health gate, pause and rollback are not implemented yet.
+**Status:** MVP complete — prechecks, wave planning, bake timer, Prometheus health gate, pause/resume, write-ahead rollback snapshots, automatic rollback, fast leader-election failover, `envtest` integration tests, and `kind` end-to-end tests in GitHub Actions.
 
-## The FleetUpgrade API
+## Architecture
+
+![fleet-operator architecture](docs/architecture.svg)
+
+```mermaid
+flowchart LR
+    U[Operator / CI] -->|kubectl apply| API[Kubernetes API Server]
+    API <-->|watch / Lease| M[fleet-operator Manager<br/>leader-elect + release-on-cancel]
+    M --> P[Prechecks<br/>ReplicaHealth · Version · NoConcurrentUpgrade]
+    P --> W[Wave Planner<br/>10% → 50% → 100%]
+    W -->|write-ahead snapshot| S[(status.previousImages)]
+    W -->|strategic merge patch| WL[Deployments & StatefulSets]
+    M -->|PromQL 5xx rate| PR[Prometheus]
+    PR -->|pass| W
+    PR -->|fail: Auto| RB[Yield → Restore previousImages → Failed]
+    PR -->|fail: Manual| PA[Paused: HealthGateFailed]
+```
+
+## The `FleetUpgrade` API
 
 `apiVersion: upgrades.example.com/v1alpha1`, `kind: FleetUpgrade`
 
 | Spec field | Meaning |
 |---|---|
-| `targetVersion` | Version to roll out (required) |
-| `selector` | Label selector for the workloads to upgrade (required) |
-| `waves` | Ordered list of `{name, percent}`. Each wave covers that percent of the selected targets (1–100). At least one is required |
-| `bakeTime` | How long to wait after each wave before the next one (optional) |
-| `healthGate.maxErrorPercent` | The wave fails if the error rate goes above this percent (0–100) |
-| `rollbackPolicy` | `Auto` (default) rolls back when the health gate fails; `Manual` waits for a person |
+| `targetVersion` | Target semantic version tag to roll out (required) |
+| `selector` | Label selector for `Deployment` and `StatefulSet` targets (required) |
+| `waves` | Ordered list of `{name, percent}` (1–100, non-decreasing, ending at 100) |
+| `bakeTime` | Wait duration after each wave before evaluating the health gate (optional) |
+| `healthGate.maxErrorPercent` | Maximum tolerated 5xx percentage from Prometheus (0–100) |
+| `rollbackPolicy` | `Auto` (default) rolls back on gate failure; `Manual` pauses for intervention |
+| `paused` | User pause/resume flag; never interrupts `RollingBack` or clears a `Manual` gate pause |
 
-Status (written by the controller): `phase` (`Pending`, `Progressing`, `Paused`, `Succeeded`, `RollingBack`, `Failed`), `currentWave`, `observedGeneration` and `conditions`.
+Status fields: `phase` (`Pending`, `Progressing`, `Paused`, `Succeeded`, `RollingBack`, `Failed`), `currentWave`, `waveAppliedAt`, `previousImages`, `observedGeneration`, and `conditions` (`Ready`, `Progressing`, `PrechecksPassed`, `HealthGatePassed`).
 
 Example: [config/samples/upgrades_v1alpha1_fleetupgrade.yaml](config/samples/upgrades_v1alpha1_fleetupgrade.yaml)
 
-## Try it
+## Quick start
 
-Needs Go, Kubebuilder and a cluster (developed against kind).
+Needs Go, Kubebuilder tooling (downloaded into `bin/` by Make), Docker, and `kind`.
 
 ```sh
-make generate manifests   # regenerate deepcopy code and the CRD after editing api/v1alpha1
+make generate manifests   # regenerate deepcopy code and CRD YAML after editing api/v1alpha1
 make install              # install the CRD into the current cluster
 kubectl apply -f config/samples/upgrades_v1alpha1_fleetupgrade.yaml
-kubectl get fleetupgrades
+kubectl get fleetupgrades -w
 ```
 
-Invalid values are rejected by the API server, with no controller needed. For example `percent: 0` or `rollbackPolicy: Bogus` fail on `kubectl apply`.
+Run the manager locally against a cluster (pass `--prometheus-url` to enable the health gate):
 
-## Prechecks
+```sh
+go run ./cmd/main.go \
+  --leader-elect \
+  --leader-elect-namespace=default \
+  --prometheus-url=http://localhost:9090
+```
 
-While an upgrade is `Pending`, the controller runs safety checks (package `internal/precheck`) and records the result in the `PrechecksPassed` condition. A failed `Block` check keeps the upgrade `Pending` and the controller looks again every 30s. A `Warn` is shown in the condition message but does not stop the upgrade.
+## Safety features
+
+### Prechecks (`internal/precheck`)
+Run while `Pending` until all blocking checks pass for the current `metadata.generation`. Failed `Block` checks requeue every 30s; `Warn` results are surfaced in `PrechecksPassed` without blocking.
 
 | Check | Blocks when |
 |---|---|
-| `ReplicaHealth` | a selected Deployment or StatefulSet is not fully ready and updated (a half-finished rollout counts), or nothing matches the selector |
-| `Version` | `targetVersion` is not semver, is older than the running image tag, or skips a major or minor (warns if the current tag is not semver) |
-| `NoConcurrentUpgrade` | another `FleetUpgrade` in the namespace is `Progressing`, `Paused` or `RollingBack` |
+| `ReplicaHealth` | any selected `Deployment` or `StatefulSet` is not fully ready/updated, or selector matches nothing |
+| `Version` | `targetVersion` is not semver, is a downgrade, or skips a major/minor version (warns if current tag is non-semver) |
+| `NoConcurrentUpgrade` | another `FleetUpgrade` in the namespace is `Progressing`, `Paused`, or `RollingBack` |
 
-A check is a small `Check` interface, so adding one is a new file. Natural next checks: certificate expiry and resource headroom.
+### Health gate & rollback (`internal/healthgate`, `internal/waves`)
+- Queries Prometheus for the `targetVersion` 5xx rate (`demo_requests_total`) once the wave's `bakeTime` elapses.
+- Snapshots each unit's original first-container image into `status.previousImages` (keyed by `"<Kind>/<name>"`) **before** patching it, so rollback targets survive operator restarts.
+- On gate failure with `rollbackPolicy: Auto`, persists `PhaseRollingBack` and yields to the watch loop so a single fresh reconcile runs idempotent `waves.Restore` (avoiding `409 Conflict` races).
+- `spec.paused` preserves `status.waveAppliedAt`, so resuming mid-bake continues the remaining bake window.
 
-Known gap: two upgrades created at the same moment can both pass `NoConcurrentUpgrade`.
+## Testing & CI
 
-## Roadmap
-- Controller: reconcile waves, bake time and the health gate against a demo workload.
-- Rollback on a failed gate.
-- Metrics (Prometheus) as the health signal.
+```sh
+go vet ./...
+make test          # unit + envtest controller & manager integration tests
+make lint          # custom golangci-lint (includes logcheck plugin)
+CERT_MANAGER_INSTALL_SKIP=true make test-e2e   # kind e2e: good rollout + auto-rollback
+```
+
+GitHub Actions runs three workflows on push and pull requests:
+- `.github/workflows/test.yml` — unit and `envtest` integration tests
+- `.github/workflows/lint.yml` — `golangci-lint` with custom plugins
+- `.github/workflows/test-e2e.yml` — `kind` cluster e2e (healthy rollout completes to `Succeeded`; unhealthy rollout auto-rolls back to `Failed` / `RolledBack`)
+
+## Documentation & Demo
+
+- One-page design doc: [docs/design.md](docs/design.md)
+- Architecture diagram: [docs/architecture.svg](docs/architecture.svg)
+- Terminal demo tape (`vhs`): [docs/demo.tape](docs/demo.tape) — run `vhs docs/demo.tape` against a `kind` cluster with the operator deployed to generate `docs/demo.gif`.
+
+## Known limitations & next steps
+- Two `FleetUpgrade` objects created simultaneously can both pass `NoConcurrentUpgrade` (no admission webhook lock yet).
+- Controller watches `FleetUpgrade` only; recovering from a blocked precheck relies on the 30s requeue rather than workload watch events.
+- Planned polish (Weeks 5–6): Prometheus operator metrics, Grafana dashboard, and Terraform/deploy refinements.

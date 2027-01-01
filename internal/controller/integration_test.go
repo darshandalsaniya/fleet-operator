@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -254,5 +255,187 @@ var _ = Describe("FleetUpgrade Integration (Manager watch loop)", func() {
 		leaderCancel()
 		Eventually(leaderDone, 5*time.Second).Should(BeClosed())
 		Eventually(standby.Elected(), 3*time.Second).Should(BeClosed())
+	})
+
+	It("should block on failing prechecks, wait for healing, then proceed and succeed", func() {
+		ns := createNamespace("int-precheck")
+		labels := map[string]string{"app": "int-precheck"}
+		d := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-a", Namespace: ns, Labels: labels},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: new(int32(1)),
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:1.0.0"}}},
+				},
+			},
+		}
+		// Leave Status unready so ReplicaHealth blocks.
+		Expect(k8sClient.Create(ctx, d)).To(Succeed())
+
+		gate := &fakeGate{res: healthgate.Result{Passed: true, HasData: true, ErrorPercent: 0, Message: "error rate 0.00% within limit 5%"}}
+		startTestManager(ctx, ns, gate)
+
+		fu := &upgradesv1alpha1.FleetUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "blocked-rollout", Namespace: ns},
+			Spec: upgradesv1alpha1.FleetUpgradeSpec{
+				Selector:      metav1.LabelSelector{MatchLabels: labels},
+				TargetVersion: "1.1.0",
+				Waves:         []upgradesv1alpha1.Wave{{Name: "all", Percent: 100}},
+				BakeTime:      &metav1.Duration{Duration: 50 * time.Millisecond},
+				HealthGate:    upgradesv1alpha1.HealthGate{MaxErrorPercent: 5},
+			},
+		}
+		Expect(k8sClient.Create(ctx, fu)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			var got upgradesv1alpha1.FleetUpgrade
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePending))
+			cond := meta.FindStatusCondition(got.Status.Conditions, condPrechecksPassed)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(cond.Reason).To(Equal("PrechecksFailed"))
+		}, timeout, poll).Should(Succeed())
+
+		var gotDeploy appsv1.Deployment
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(d), &gotDeploy)).To(Succeed())
+		Expect(gotDeploy.Spec.Template.Spec.Containers[0].Image).To(Equal("app:1.0.0"))
+
+		// Heal the deployment status and bump an annotation on FleetUpgrade to trigger
+		// an immediate watch reconcile instead of waiting the 30s retry interval.
+		gotDeploy.Status.Replicas = 1
+		gotDeploy.Status.ReadyReplicas = 1
+		gotDeploy.Status.UpdatedReplicas = 1
+		gotDeploy.Status.AvailableReplicas = 1
+		gotDeploy.Status.ObservedGeneration = gotDeploy.Generation
+		Expect(k8sClient.Status().Update(ctx, &gotDeploy)).To(Succeed())
+
+		var gotFU upgradesv1alpha1.FleetUpgrade
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &gotFU)).To(Succeed())
+		gotFU.Annotations = map[string]string{"test/retrigger": "1"}
+		Expect(k8sClient.Update(ctx, &gotFU)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			var got upgradesv1alpha1.FleetUpgrade
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseSucceeded))
+		}, timeout, poll).Should(Succeed())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(d), &gotDeploy)).To(Succeed())
+		Expect(gotDeploy.Spec.Template.Spec.Containers[0].Image).To(Equal("app:1.1.0"))
+	})
+
+	It("should pause when spec.paused is true and resume to completion", func() {
+		ns := createNamespace("int-pause")
+		labels := map[string]string{"app": "int-pause"}
+		for _, name := range []string{"web-a", "web-b"} {
+			createReadyDeployment(ctx, ns, name, labels)
+		}
+
+		gate := &fakeGate{res: healthgate.Result{Passed: true, HasData: true, ErrorPercent: 0, Message: "error rate 0.00% within limit 5%"}}
+		startTestManager(ctx, ns, gate)
+
+		fu := &upgradesv1alpha1.FleetUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "paused-rollout", Namespace: ns},
+			Spec: upgradesv1alpha1.FleetUpgradeSpec{
+				Selector:      metav1.LabelSelector{MatchLabels: labels},
+				TargetVersion: "1.1.0",
+				Waves:         []upgradesv1alpha1.Wave{{Name: "canary", Percent: 50}, {Name: "all", Percent: 100}},
+				BakeTime:      &metav1.Duration{Duration: 50 * time.Millisecond},
+				HealthGate:    upgradesv1alpha1.HealthGate{MaxErrorPercent: 5},
+				Paused:        true,
+			},
+		}
+		Expect(k8sClient.Create(ctx, fu)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			var got upgradesv1alpha1.FleetUpgrade
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			cond := meta.FindStatusCondition(got.Status.Conditions, condProgressing)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Reason).To(Equal("PausedByUser"))
+		}, timeout, poll).Should(Succeed())
+
+		for _, name := range []string{"web-a", "web-b"} {
+			var d appsv1.Deployment
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &d)).To(Succeed())
+			Expect(d.Spec.Template.Spec.Containers[0].Image).To(Equal("app:1.0.0"))
+		}
+
+		var gotFU upgradesv1alpha1.FleetUpgrade
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &gotFU)).To(Succeed())
+		gotFU.Spec.Paused = false
+		Expect(k8sClient.Update(ctx, &gotFU)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			var got upgradesv1alpha1.FleetUpgrade
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhaseSucceeded))
+		}, timeout, poll).Should(Succeed())
+
+		for _, name := range []string{"web-a", "web-b"} {
+			var d appsv1.Deployment
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &d)).To(Succeed())
+			Expect(d.Spec.Template.Spec.Containers[0].Image).To(Equal("app:1.1.0"))
+		}
+	})
+
+	It("should stay paused on HealthGateFailed under Manual policy even when spec.paused is false", func() {
+		ns := createNamespace("int-manual")
+		labels := map[string]string{"app": "int-manual"}
+		for _, name := range []string{"web-a", "web-b"} {
+			createReadyDeployment(ctx, ns, name, labels)
+		}
+
+		gate := &fakeGate{res: healthgate.Result{Passed: false, HasData: true, ErrorPercent: 30, Message: "error rate 30.00% exceeds limit 5%"}}
+		startTestManager(ctx, ns, gate)
+
+		fu := &upgradesv1alpha1.FleetUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "manual-rollout", Namespace: ns},
+			Spec: upgradesv1alpha1.FleetUpgradeSpec{
+				Selector:       metav1.LabelSelector{MatchLabels: labels},
+				TargetVersion:  "1.1.0",
+				Waves:          []upgradesv1alpha1.Wave{{Name: "canary", Percent: 50}, {Name: "all", Percent: 100}},
+				BakeTime:       &metav1.Duration{Duration: 50 * time.Millisecond},
+				HealthGate:     upgradesv1alpha1.HealthGate{MaxErrorPercent: 5},
+				RollbackPolicy: upgradesv1alpha1.RollbackPolicyManual,
+			},
+		}
+		Expect(k8sClient.Create(ctx, fu)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			var got upgradesv1alpha1.FleetUpgrade
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			g.Expect(meta.IsStatusConditionFalse(got.Status.Conditions, condHealthGatePassed)).To(BeTrue())
+			cond := meta.FindStatusCondition(got.Status.Conditions, condProgressing)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Reason).To(Equal(reasonHealthGateFailed))
+			g.Expect(got.Status.PreviousImages).To(Equal(map[string]string{"Deployment/web-a": "app:1.0.0"}))
+		}, timeout, poll).Should(Succeed())
+
+		// Trigger a reconcile with spec.paused=false; Manual gate pause must remain intact.
+		var gotFU upgradesv1alpha1.FleetUpgrade
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &gotFU)).To(Succeed())
+		gotFU.Annotations = map[string]string{"test/retrigger": "1"}
+		Expect(k8sClient.Update(ctx, &gotFU)).To(Succeed())
+
+		Consistently(func(g Gomega) {
+			var got upgradesv1alpha1.FleetUpgrade
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fu), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(upgradesv1alpha1.PhasePaused))
+			cond := meta.FindStatusCondition(got.Status.Conditions, condProgressing)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Reason).To(Equal(reasonHealthGateFailed))
+		}, 500*time.Millisecond, poll).Should(Succeed())
+
+		var dA, dB appsv1.Deployment
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "web-a"}, &dA)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "web-b"}, &dB)).To(Succeed())
+		Expect(dA.Spec.Template.Spec.Containers[0].Image).To(Equal("app:1.1.0"))
+		Expect(dB.Spec.Template.Spec.Containers[0].Image).To(Equal("app:1.0.0"))
 	})
 })
